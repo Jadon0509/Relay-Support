@@ -1,0 +1,77 @@
+name: Verify and deploy
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['README.md']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: relay
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Check state isolation, review permissions and citation selection
+        run: |
+          pip install fastapi==0.141.1 httpx==0.28.1
+          python -m unittest -v
+          python evaluate.py
+      - name: Exercise the Docker API and standalone Python browser app
+        run: |
+          docker build -t relay .
+          docker run -d --name desk -e RELAY_REVIEWER=ci-fixture -p 127.0.0.1:8000:8000 relay
+          npm install --no-audit --no-fund react@18.3.1 react-dom@18.3.1 esbuild@0.25.12 pyodide@0.27.7 playwright@1.56.1
+          ./node_modules/.bin/esbuild desk.jsx --bundle --define:DEMO=true --minify --outfile=public/bundle.js
+          cp -r node_modules/pyodide public/runtime
+          cp index.html relay.py eval.json public/
+          python -m http.server 8100 --bind 127.0.0.1 --directory public &
+          node check.cjs
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.release.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: release
+  local-llm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Benchmark real model responses on synthetic support prompts
+        run: |
+          pip install fastapi==0.141.1
+          docker run -d --name ollama -p 127.0.0.1:11434:11434 ollama/ollama:0.12.6
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:11434/api/tags
+          docker exec ollama ollama pull qwen2.5:0.5b
+          RELAY_MODEL=qwen2.5:0.5b python evaluate.py
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: generation-evaluation
+          path: llm.json
